@@ -20,6 +20,10 @@
 
 > Do not put your OpenAI API key in browser code, mobile code, screenshots, or commits.
 
+## Architecture
+
+![Secure OpenAI Responses API architecture](docs/architecture.jpg)
+
 ## Setup
 
 1. Install dependencies:
