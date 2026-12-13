@@ -117,8 +117,17 @@
           });
 
           if (!res.ok || !res.body) {
+            let errorMessage = "Something went wrong. Try again.";
+            try {
+              const data = await res.json();
+              if (data?.error && typeof data.error === "string") {
+                errorMessage = data.error;
+              }
+            } catch {
+              // Keep default friendly message if response is not JSON.
+            }
             statusEl.textContent = "";
-            answerEl.textContent = "Something went wrong. Try again.";
+            answerEl.textContent = errorMessage;
             return;
           }
 

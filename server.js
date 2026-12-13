@@ -10,6 +10,9 @@ const client = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
+const MAX_INPUT_CHARS = Number(process.env.MAX_INPUT_CHARS) || 4000;
+const MAX_RETRY_ATTEMPTS = 3;
+
 const STUDY_INSTRUCTIONS = `
 Job: Explain this concept for a first-year student.
 1. Language: Use simple, clear English suitable for Indian college students; define any technical term briefly.
@@ -20,89 +23,6 @@ Job: Explain this concept for a first-year student.
 6. Honesty: Do not invent facts, citations, or statistics.
 7. Fallback: If the topic is missing, unclear, or you are unsure, say what is unclear and state what the student should verify from their textbook or syllabus.
 `.trim();
-
-app.post("/api/ai", async (req, res) => {
-  try {
-    const userText = req.body?.topic ?? req.body?.message;
-
-    if (!userText || typeof userText !== "string") {
-      return res.status(400).json({ error: "topic is required" });
-    }
-
-    const trimmedText = userText.trim();
-    if (!trimmedText) {
-      return res.status(400).json({ error: "topic is required" });
-    }
-
-    if (!process.env.OPENAI_API_KEY) {
-      return res.status(500).json({ error: "AI request failed" });
-    }
-
-    const response = await client.responses.create({
-      model: "gpt-4o-mini",
-      instructions: STUDY_INSTRUCTIONS,
-      input: trimmedText,
-      max_output_tokens: 180,
-    });
-
-    res.json({ answer: response.output_text });
-  } catch (error) {
-    console.error("AI request error:", error?.status ?? error?.name ?? "Unknown error");
-    res.status(500).json({ error: "AI request failed" });
-  }
-});
-
-app.post("/api/ai/stream", async (req, res) => {
-  try {
-    const userText = req.body?.prompt ?? req.body?.topic ?? req.body?.message;
-
-    if (!userText || typeof userText !== "string") {
-      return res.status(400).json({ error: "prompt is required" });
-    }
-
-    const trimmedText = userText.trim();
-    if (!trimmedText) {
-      return res.status(400).json({ error: "prompt is required" });
-    }
-
-    if (!process.env.OPENAI_API_KEY) {
-      return res.status(500).json({ error: "AI request failed" });
-    }
-
-    const stream = await client.responses.create({
-      model: "gpt-4o-mini",
-      instructions: STUDY_INSTRUCTIONS,
-      input: trimmedText,
-      max_output_tokens: 180,
-      stream: true,
-    });
-
-    res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders();
-
-    for await (const event of stream) {
-      if (res.writableEnded || req.destroyed) {
-        break;
-      }
-      if (event.type === "response.output_text.delta") {
-        res.write(event.delta);
-      }
-    }
-
-    if (!res.writableEnded) {
-      res.end();
-    }
-  } catch (error) {
-    console.error("AI stream error:", error?.status ?? error?.name ?? "Unknown error");
-    if (!res.headersSent) {
-      res.status(500).json({ error: "AI request failed" });
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-  }
-});
 
 const CAMPUS_EVENT_INSTRUCTIONS = `
 Extract campus event details from the provided text.
@@ -130,42 +50,202 @@ const CAMPUS_EVENT_SCHEMA = {
   required: ["title", "date_text", "venue", "fee_rupees", "tags"],
 };
 
-app.post("/api/event/extract", async (req, res) => {
-  try {
-    const eventText = req.body?.eventText;
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
-    if (!eventText || typeof eventText !== "string") {
-      return res.status(400).json({ error: "eventText is required" });
+function retryDelayMs(error, attempt) {
+  const retryAfter = error?.headers?.get?.("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return seconds * 1000;
     }
+  }
 
-    const trimmedText = eventText.trim();
-    if (!trimmedText) {
-      return res.status(400).json({ error: "eventText is required" });
+  const base = 500 * 2 ** attempt;
+  const jitter = Math.floor(Math.random() * 250);
+  return base + jitter;
+}
+
+function validateUserText(rawValue, fieldName) {
+  if (!rawValue || typeof rawValue !== "string") {
+    return { ok: false, status: 400, error: `${fieldName} is required` };
+  }
+
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return { ok: false, status: 400, error: `${fieldName} is required` };
+  }
+
+  if (trimmed.length > MAX_INPUT_CHARS) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Please send a shorter prompt (max ${MAX_INPUT_CHARS} characters).`,
+    };
+  }
+
+  return { ok: true, value: trimmed };
+}
+
+function toFriendlyError(error, routeName) {
+  const status = error?.status;
+  console.error("OpenAI request failed", {
+    route: routeName,
+    status,
+    code: error?.code,
+    message: error?.message,
+  });
+
+  if (status === 429) {
+    return {
+      status: 429,
+      error: "AI is busy or this project hit a limit. Try again in a minute.",
+    };
+  }
+
+  if (status === 503) {
+    return {
+      status: 503,
+      error: "AI service is temporarily overloaded. Try again shortly.",
+    };
+  }
+
+  return {
+    status: status || 500,
+    error: "AI request failed. Please try again.",
+  };
+}
+
+async function withRetry(fn) {
+  for (let attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const status = error?.status;
+      const temporary = status === 429 || status === 503;
+
+      if (!temporary || attempt === MAX_RETRY_ATTEMPTS - 1) {
+        throw error;
+      }
+
+      await sleep(retryDelayMs(error, attempt));
+    }
+  }
+}
+
+app.post("/api/ai", async (req, res) => {
+  try {
+    const check = validateUserText(req.body?.topic ?? req.body?.message, "topic");
+    if (!check.ok) {
+      return res.status(check.status).json({ error: check.error });
     }
 
     if (!process.env.OPENAI_API_KEY) {
-      return res.status(500).json({ error: "AI request failed" });
+      return res.status(500).json({ error: "AI request failed. Please try again." });
     }
 
-    const response = await client.responses.create({
-      model: "gpt-4o-mini",
-      instructions: CAMPUS_EVENT_INSTRUCTIONS,
-      input: trimmedText,
-      text: {
-        format: {
-          type: "json_schema",
-          name: "campus_event",
-          strict: true,
-          schema: CAMPUS_EVENT_SCHEMA,
+    const response = await withRetry(() =>
+      client.responses.create({
+        model: "gpt-4o-mini",
+        instructions: STUDY_INSTRUCTIONS,
+        input: check.value,
+        max_output_tokens: 180,
+      })
+    );
+
+    res.json({ answer: response.output_text });
+  } catch (error) {
+    const friendly = toFriendlyError(error, "/api/ai");
+    res.status(friendly.status).json({ error: friendly.error });
+  }
+});
+
+app.post("/api/ai/stream", async (req, res) => {
+  try {
+    const check = validateUserText(
+      req.body?.prompt ?? req.body?.topic ?? req.body?.message,
+      "prompt"
+    );
+    if (!check.ok) {
+      return res.status(check.status).json({ error: check.error });
+    }
+
+    if (!process.env.OPENAI_API_KEY) {
+      return res.status(500).json({ error: "AI request failed. Please try again." });
+    }
+
+    const stream = await withRetry(() =>
+      client.responses.create({
+        model: "gpt-4o-mini",
+        instructions: STUDY_INSTRUCTIONS,
+        input: check.value,
+        max_output_tokens: 180,
+        stream: true,
+      })
+    );
+
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders();
+
+    for await (const event of stream) {
+      if (res.writableEnded || req.destroyed) {
+        break;
+      }
+      if (event.type === "response.output_text.delta") {
+        res.write(event.delta);
+      }
+    }
+
+    if (!res.writableEnded) {
+      res.end();
+    }
+  } catch (error) {
+    const friendly = toFriendlyError(error, "/api/ai/stream");
+    if (!res.headersSent) {
+      res.status(friendly.status).json({ error: friendly.error });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+app.post("/api/event/extract", async (req, res) => {
+  try {
+    const check = validateUserText(req.body?.eventText, "eventText");
+    if (!check.ok) {
+      return res.status(check.status).json({ error: check.error });
+    }
+
+    if (!process.env.OPENAI_API_KEY) {
+      return res.status(500).json({ error: "AI request failed. Please try again." });
+    }
+
+    const response = await withRetry(() =>
+      client.responses.create({
+        model: "gpt-4o-mini",
+        instructions: CAMPUS_EVENT_INSTRUCTIONS,
+        input: check.value,
+        max_output_tokens: 250,
+        text: {
+          format: {
+            type: "json_schema",
+            name: "campus_event",
+            strict: true,
+            schema: CAMPUS_EVENT_SCHEMA,
+          },
         },
-      },
-    });
+      })
+    );
 
     const data = JSON.parse(response.output_text);
     res.json({ event: data });
   } catch (error) {
-    console.error("Event extract error:", error?.status ?? error?.name ?? "Unknown error");
-    res.status(500).json({ error: "AI request failed" });
+    const friendly = toFriendlyError(error, "/api/event/extract");
+    res.status(friendly.status).json({ error: friendly.error });
   }
 });
 
