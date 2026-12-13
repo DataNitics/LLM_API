@@ -10,8 +10,49 @@ const client = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
+const MODEL_NAME = "gpt-4o-mini";
 const MAX_INPUT_CHARS = Number(process.env.MAX_INPUT_CHARS) || 4000;
 const MAX_RETRY_ATTEMPTS = 3;
+const DAILY_REQUEST_LIMIT = Number.isFinite(Number(process.env.DAILY_REQUEST_LIMIT))
+  ? Number(process.env.DAILY_REQUEST_LIMIT)
+  : 200;
+
+let dailyUsageState = {
+  date: new Date().toISOString().slice(0, 10),
+  count: 0,
+};
+
+function getTodayUtc() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function reserveDailyRequest() {
+  const today = getTodayUtc();
+  if (dailyUsageState.date !== today) {
+    dailyUsageState = { date: today, count: 0 };
+  }
+
+  if (dailyUsageState.count >= DAILY_REQUEST_LIMIT) {
+    return {
+      ok: false,
+      status: 429,
+      error: "Daily AI request limit reached. Please try again tomorrow.",
+    };
+  }
+
+  dailyUsageState.count += 1;
+  return { ok: true, count: dailyUsageState.count };
+}
+
+function logUsage(route, response) {
+  console.log("openai_usage", {
+    route,
+    model: MODEL_NAME,
+    response_id: response?.id ?? null,
+    daily_count: dailyUsageState.count,
+    usage: response?.usage ?? null,
+  });
+}
 
 const STUDY_INSTRUCTIONS = `
 Job: Explain this concept for a first-year student.
@@ -146,16 +187,22 @@ app.post("/api/ai", async (req, res) => {
       return res.status(500).json({ error: "AI request failed. Please try again." });
     }
 
+    const budget = reserveDailyRequest();
+    if (!budget.ok) {
+      return res.status(budget.status).json({ error: budget.error });
+    }
+
     const response = await withRetry(() =>
       client.responses.create({
-        model: "gpt-4o-mini",
+        model: MODEL_NAME,
         instructions: STUDY_INSTRUCTIONS,
         input: check.value,
         max_output_tokens: 180,
       })
     );
 
-    res.json({ answer: response.output_text });
+    logUsage("/api/ai", response);
+    res.json({ answer: response.output_text, usage: response.usage });
   } catch (error) {
     const friendly = toFriendlyError(error, "/api/ai");
     res.status(friendly.status).json({ error: friendly.error });
@@ -176,9 +223,14 @@ app.post("/api/ai/stream", async (req, res) => {
       return res.status(500).json({ error: "AI request failed. Please try again." });
     }
 
+    const budget = reserveDailyRequest();
+    if (!budget.ok) {
+      return res.status(budget.status).json({ error: budget.error });
+    }
+
     const stream = await withRetry(() =>
       client.responses.create({
-        model: "gpt-4o-mini",
+        model: MODEL_NAME,
         instructions: STUDY_INSTRUCTIONS,
         input: check.value,
         max_output_tokens: 180,
@@ -191,13 +243,21 @@ app.post("/api/ai/stream", async (req, res) => {
     res.setHeader("Connection", "keep-alive");
     res.flushHeaders();
 
+    let completedResponse = null;
+
     for await (const event of stream) {
       if (res.writableEnded || req.destroyed) {
         break;
       }
       if (event.type === "response.output_text.delta") {
         res.write(event.delta);
+      } else if (event.type === "response.completed") {
+        completedResponse = event.response;
       }
+    }
+
+    if (completedResponse) {
+      logUsage("/api/ai/stream", completedResponse);
     }
 
     if (!res.writableEnded) {
@@ -224,9 +284,14 @@ app.post("/api/event/extract", async (req, res) => {
       return res.status(500).json({ error: "AI request failed. Please try again." });
     }
 
+    const budget = reserveDailyRequest();
+    if (!budget.ok) {
+      return res.status(budget.status).json({ error: budget.error });
+    }
+
     const response = await withRetry(() =>
       client.responses.create({
-        model: "gpt-4o-mini",
+        model: MODEL_NAME,
         instructions: CAMPUS_EVENT_INSTRUCTIONS,
         input: check.value,
         max_output_tokens: 250,
@@ -241,8 +306,9 @@ app.post("/api/event/extract", async (req, res) => {
       })
     );
 
+    logUsage("/api/event/extract", response);
     const data = JSON.parse(response.output_text);
-    res.json({ event: data });
+    res.json({ event: data, usage: response.usage });
   } catch (error) {
     const friendly = toFriendlyError(error, "/api/event/extract");
     res.status(friendly.status).json({ error: friendly.error });
